@@ -233,9 +233,14 @@ class RepairOrderViewSet(ShopScopedQuerysetMixin, viewsets.ModelViewSet):
         """'06 Zəmanətlər' səhifəsi — yalnız zəmanət başlamış (təhvil verilmiş) təmirlər."""
         # Təhvil verilib sonra ləğv edilmiş təmir (warranty_started_at artıq doldurulub) bu
         # siyahıdan çıxır — ləğv edilmiş xidmətə zəmanət şərti tətbiq olunmur.
+        # Sıralama: ən son əlavə edilən (ən son təhvil verilən) zəmanət BİRİNCİ. Əvvəllər "ən tez
+        # bitən birinci" idi (warranty_days_left üzrə) — yeni əlavə edilən siyahının sonunda itirdi.
+        # Eyni gün təhvil verilənlər üçün dəqiq təhvil vaxtı, sonra id üzrə azalan.
         qs = (self.filter_queryset(self.get_queryset())
               .exclude(warranty_started_at__isnull=True)
-              .exclude(status=RepairStatus.CANCELLED))
+              .exclude(status=RepairStatus.CANCELLED)
+              .select_related("customer")
+              .order_by("-warranty_started_at", "-delivered_at", "-id"))
         data = []
         for r in qs:
             data.append({
@@ -250,7 +255,6 @@ class RepairOrderViewSet(ShopScopedQuerysetMixin, viewsets.ModelViewSet):
                 "warranty_days": r.warranty_days,
                 "warranty_days_left": r.warranty_days_left,
             })
-        data.sort(key=lambda x: (x["warranty_days_left"] is None, x["warranty_days_left"]))
         return Response(data)
 
     @action(detail=False, methods=["get"], url_path="debts")
