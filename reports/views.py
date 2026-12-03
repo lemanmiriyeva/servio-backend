@@ -191,10 +191,25 @@ class ReportsSummaryView(APIView):
             if r.sale_price and r.cost_price:
                 cost_from_repairs += (r.cost_price * p.amount / r.sale_price)
 
-        cost_paid_unrelated = (CashTransaction.objects.filter(
-            shop=shop, type=TransactionType.SUPPLIER_PAYMENT, repair__isnull=True,
+        # DÜZƏLİŞ (mənfəət "70 AZN" göstərir, əslində çox daha çoxdur): Təchizatçılar
+        # səhifəsindəki "Borc ödə" (SupplierViewSet.pay) CashTransaction-ı repair=NULL ilə
+        # yazır, amma həmin pul təmirlərə bağlı alışların borcunu bağlayır — bu təmirlərin
+        # maya dəyəri isə yuxarıda (cost_from_repairs) satış tanınanda ARTIQ çıxılıb. Köhnə
+        # kod isə repair=NULL olan BÜTÜN SUPPLIER_PAYMENT-ləri bir də maya dəyərinə əlavə
+        # edirdi — nəticədə hər "Borc ödə" eyni xərci İKİNCİ DƏFƏ mənfəətdən çıxırdı.
+        # İndi yalnız (1) təchizatçısız və təmirsiz birbaşa ödənişlər, (2) təmirə BAĞLI
+        # OLMAYAN alışlara edilən ödənişlər (SupplierPurchasePayment, purchase.repair=NULL)
+        # cash-basis ilə sayılır.
+        from suppliers.models import SupplierPurchasePayment, PurchaseStatus
+        cost_paid_direct = (CashTransaction.objects.filter(
+            shop=shop, type=TransactionType.SUPPLIER_PAYMENT, repair__isnull=True, supplier__isnull=True,
             created_at__date__gte=start, created_at__date__lte=end,
         ).aggregate(s=Sum("amount"))["s"] or Decimal("0"))
+        cost_paid_unlinked_purchases = (SupplierPurchasePayment.objects.filter(
+            purchase__shop=shop, purchase__repair__isnull=True,
+            paid_at__date__gte=start, paid_at__date__lte=end,
+        ).exclude(purchase__status=PurchaseStatus.CANCELLED).aggregate(s=Sum("amount"))["s"] or Decimal("0"))
+        cost_paid_unrelated = cost_paid_direct + cost_paid_unlinked_purchases
         cost_recovered = (CashTransaction.objects.filter(
             shop=shop, type=TransactionType.EXPENSE_REFUND, repair__isnull=True,
             created_at__date__gte=start, created_at__date__lte=end,
