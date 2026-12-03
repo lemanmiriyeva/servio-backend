@@ -6,7 +6,8 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from accounts.mixins import ShopScopedQuerysetMixin, HasModulePermission
 from accounts.models import Module
-from .models import Supplier, SupplierPurchasePayment, sync_repair_cost_price
+from django.db import transaction
+from .models import Supplier, SupplierPurchase, SupplierPurchasePayment, PurchaseStatus, sync_repair_cost_price
 from .serializers import SupplierSerializer
 
 
@@ -34,32 +35,47 @@ class SupplierViewSet(ShopScopedQuerysetMixin, viewsets.ModelViewSet):
             return Response({"detail": "Məbləğ sıfırdan böyük olmalıdır."}, status=status.HTTP_400_BAD_REQUEST)
 
         method = request.data.get("method", "cash")
+        # DÜZƏLİŞ: FIFO yalnız LƏĞV EDİLMƏMİŞ alışlara tətbiq olunur. Əvvəllər ləğv edilmiş
+        # (bağlı təmir ləğv olunmuş) açıq alışlara da pul yazılırdı — onlar total_debt-dən
+        # çıxarıldığı üçün ödəniş edilsə də "Qalıq borc" azalmırdı, pul isə Kassadan düşürdü.
+        open_purchases = list(
+            supplier.purchases.exclude(status=PurchaseStatus.CANCELLED)
+            .filter(paid_amount__lt=models.F("amount")).order_by("purchased_at", "id")
+        )
+        total_open = sum((p.remaining for p in open_purchases), Decimal("0"))
+        if total_open <= 0:
+            return Response({"detail": "Bu təchizatçının açıq borcu yoxdur."}, status=status.HTTP_400_BAD_REQUEST)
+        if amount > total_open:
+            return Response({"detail": f"Məbləğ qalıq borcdan ({total_open} AZN) çox ola bilməz."},
+                            status=status.HTTP_400_BAD_REQUEST)
+
         # Kassada/kartda bu qədər pul yoxdursa, ödənişi qeydə almadan dayandırırıq —
         # "Kassada vəsait yoxdur" (bax: assert_sufficient_balance). `method` ötürülür ki,
         # kartla ödəniş kartın öz balansı ilə yoxlansın, nağd balansı ilə yox.
-        from finance.models import assert_sufficient_balance
+        from finance.models import assert_sufficient_balance, CashTransaction, TransactionType
         assert_sufficient_balance(supplier.shop, amount, method)
-        remaining_to_apply = amount
-        for purchase in supplier.purchases.filter(paid_amount__lt=models.F("amount")).order_by("purchased_at"):
-            if remaining_to_apply <= 0:
-                break
-            owed = purchase.remaining
-            applied = min(owed, remaining_to_apply)
-            purchase.paid_amount += applied
-            purchase.save(update_fields=["paid_amount"])
-            # Bu alışın öz "hansı tarixdə nə qədər ödənilib" tarixçəsi üçün — bir ödəniş
-            # bir neçə alışa bölünə bilər (FIFO), ona görə hər paya ayrı qeyd yaradılır.
-            SupplierPurchasePayment.objects.create(purchase=purchase, amount=applied, method=method)
-            remaining_to_apply -= applied
 
-        from finance.models import CashTransaction, TransactionType
-        CashTransaction.objects.create(
-            shop=supplier.shop, type=TransactionType.SUPPLIER_PAYMENT,
-            amount=amount - remaining_to_apply if remaining_to_apply > 0 else amount,
-            method=method,
-            description=f"{supplier.name} — borc ödənişi",
-            supplier=supplier, created_by=request.user,
-        )
+        with transaction.atomic():
+            remaining_to_apply = amount
+            for purchase in SupplierPurchase.objects.select_for_update().filter(pk__in=[p.pk for p in open_purchases]).order_by("purchased_at", "id"):
+                if remaining_to_apply <= 0:
+                    break
+                applied = min(purchase.remaining, remaining_to_apply)
+                if applied <= 0:
+                    continue
+                purchase.paid_amount += applied
+                purchase.save(update_fields=["paid_amount"])
+                # Bu alışın öz "hansı tarixdə nə qədər ödənilib" tarixçəsi üçün — bir ödəniş
+                # bir neçə alışa bölünə bilər (FIFO), ona görə hər paya ayrı qeyd yaradılır.
+                SupplierPurchasePayment.objects.create(purchase=purchase, amount=applied, method=method)
+                remaining_to_apply -= applied
+
+            CashTransaction.objects.create(
+                shop=supplier.shop, type=TransactionType.SUPPLIER_PAYMENT,
+                amount=amount - remaining_to_apply, method=method,
+                description=f"{supplier.name} — borc ödənişi",
+                supplier=supplier, created_by=request.user,
+            )
         # get_object()-in prefetch_related("purchases") keşi yuxarıdakı dəyişikliklərdən
         # sonra köhnəlmiş qalır — cavab üçün təzə obyekt oxuyuruq.
         fresh = self.get_queryset().get(pk=supplier.pk)
